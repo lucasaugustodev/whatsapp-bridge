@@ -222,92 +222,86 @@ func SendMessage(conn *cdp.Connection, contact, text string) error {
 	}
 	time.Sleep(1500 * time.Millisecond) // Wait for search results
 
-	// Step 3: Click on the first matching result
-	jsClickResult := fmt.Sprintf(`
+	// Step 3: Find matching contact and get coordinates, then click via CDP mouse
+	jsFindResult := fmt.Sprintf(`
 	(function() {
 		var target = %q;
 		var targetLower = target.toLowerCase();
-
-		// Look for chat list items that match
-		var cells = document.querySelectorAll('[data-testid="cell-frame-container"]');
-		if (cells.length === 0) {
-			cells = document.querySelectorAll('[data-testid="chat-list-item"]');
-		}
-		if (cells.length === 0) {
-			// Broader search
-			cells = document.querySelectorAll('div[role="listitem"]');
-		}
-		if (cells.length === 0) {
-			cells = document.querySelectorAll('div[role="row"]');
-		}
-
-		for (var i = 0; i < cells.length; i++) {
-			var title = cells[i].querySelector('span[title]');
-			if (!title) {
-				var spans = cells[i].querySelectorAll('span');
-				for (var j = 0; j < spans.length; j++) {
-					if (spans[j].title) { title = spans[j]; break; }
+		var selectors = ['[data-testid="cell-frame-container"]','[data-testid="chat-list-item"]','div[role="listitem"]','div[role="row"]'];
+		for (var s = 0; s < selectors.length; s++) {
+			var cells = document.querySelectorAll(selectors[s]);
+			for (var i = 0; i < cells.length; i++) {
+				var title = cells[i].querySelector('span[title]');
+				if (!title) {
+					var spans = cells[i].querySelectorAll('span');
+					for (var j = 0; j < spans.length; j++) { if (spans[j].title) { title = spans[j]; break; } }
+				}
+				var match = false;
+				if (title && title.title.toLowerCase().indexOf(targetLower) >= 0) match = true;
+				if (!match && title && title.textContent.toLowerCase().indexOf(targetLower) >= 0) match = true;
+				if (match) {
+					var rect = cells[i].getBoundingClientRect();
+					return JSON.stringify({found:true, x:Math.round(rect.x+rect.width/2), y:Math.round(rect.y+rect.height/2), name:title.title||title.textContent});
 				}
 			}
-			if (title && title.title.toLowerCase().indexOf(targetLower) >= 0) {
-				cells[i].click();
-				return 'clicked: ' + title.title;
-			}
-			// Also check textContent
-			if (title && title.textContent.toLowerCase().indexOf(targetLower) >= 0) {
-				cells[i].click();
-				return 'clicked: ' + title.textContent;
-			}
 		}
-
-		// If still not found, try the search results panel
-		var results = document.querySelectorAll('[data-testid="search-result"]');
-		for (var i = 0; i < results.length; i++) {
-			var txt = results[i].textContent.toLowerCase();
-			if (txt.indexOf(targetLower) >= 0) {
-				results[i].click();
-				return 'clicked_search_result';
-			}
-		}
-
-		return 'contact_not_found';
+		return JSON.stringify({found:false});
 	})();
 	`, contact)
 
-	res, err = evalJS(conn, jsClickResult)
+	res, err = evalJS(conn, jsFindResult)
 	if err != nil {
-		return fmt.Errorf("failed to click contact: %w", err)
+		return fmt.Errorf("failed to find contact: %w", err)
 	}
-	log.Printf("Click contact result: %s", res)
-	if strings.Contains(res, "not_found") {
+
+	var findResult struct {
+		Found bool   `json:"found"`
+		X     int    `json:"x"`
+		Y     int    `json:"y"`
+		Name  string `json:"name"`
+	}
+	json.Unmarshal([]byte(res), &findResult)
+	if !findResult.Found {
 		return fmt.Errorf("contact '%s' not found in search results", contact)
 	}
-	time.Sleep(1000 * time.Millisecond) // Wait for chat to open
 
-	// Step 4: Focus the compose box
-	jsFocusCompose := `
+	log.Printf("Found contact %q at (%d,%d), clicking via CDP mouse", findResult.Name, findResult.X, findResult.Y)
+	if err := conn.DispatchMouseClick(findResult.X, findResult.Y); err != nil {
+		return fmt.Errorf("failed to click contact: %w", err)
+	}
+	time.Sleep(1500 * time.Millisecond) // Wait for chat to open
+
+	// Step 4: Find compose box coords and click via CDP mouse
+	jsFindCompose := `
 	(function() {
 		var compose = document.querySelector('[data-testid="conversation-compose-box-input"]');
 		if (!compose) compose = document.querySelector('footer div[contenteditable="true"]');
-		if (!compose) compose = document.querySelector('div[contenteditable="true"][data-testid="conversation-compose-box-input"]');
 		if (!compose) {
-			// Broader fallback
 			var editables = document.querySelectorAll('footer div[contenteditable="true"], div[data-testid="conversation-compose-box-input"]');
 			if (editables.length > 0) compose = editables[editables.length - 1];
 		}
-		if (!compose) return 'compose_not_found';
+		if (!compose) return JSON.stringify({found:false});
+		var rect = compose.getBoundingClientRect();
 		compose.focus();
-		return 'focused';
+		return JSON.stringify({found:true, x:Math.round(rect.x+rect.width/2), y:Math.round(rect.y+rect.height/2)});
 	})();
 	`
-	res, err = evalJS(conn, jsFocusCompose)
+	res, err = evalJS(conn, jsFindCompose)
 	if err != nil {
-		return fmt.Errorf("failed to focus compose box: %w", err)
+		return fmt.Errorf("failed to find compose box: %w", err)
 	}
-	if strings.Contains(res, "not_found") {
+	var composeResult struct {
+		Found bool `json:"found"`
+		X     int  `json:"x"`
+		Y     int  `json:"y"`
+	}
+	json.Unmarshal([]byte(res), &composeResult)
+	if !composeResult.Found {
 		return fmt.Errorf("compose box not found - chat may not have opened")
 	}
-	time.Sleep(300 * time.Millisecond)
+	log.Printf("Compose box at (%d,%d), clicking via CDP mouse", composeResult.X, composeResult.Y)
+	conn.DispatchMouseClick(composeResult.X, composeResult.Y)
+	time.Sleep(500 * time.Millisecond)
 
 	// Step 5: Type the message
 	if err := typeText(conn, text); err != nil {
